@@ -6,6 +6,8 @@
  * overridden per call. Port of `laya/hooks.py`.
  */
 
+import { pyRepr } from "./common.js";
+
 /** Mutable state passed to every hook for one call. */
 export class PredictContext {
   /** `states` / `questions` may be rewritten by `onPredictStart`. */
@@ -243,8 +245,18 @@ export function composeHooks(
   onPredictStart?: PredictHookArg,
   onPredictEnd?: PredictHookArg,
 ): Hook[] {
+  if (
+    defaultHooksList.length === 0 && installed.length === 0 && (hooks === null || hooks === undefined) &&
+    (onPredictStart === null || onPredictStart === undefined) &&
+    (onPredictEnd === null || onPredictEnd === undefined)
+  ) {
+    return EMPTY_HOOKS;
+  }
   return [...defaultHooksList, ...installed, ...normaliseHooks(hooks, onPredictStart, onPredictEnd)];
 }
+
+const EMPTY_HOOKS: Hook[] = [];
+Object.freeze(EMPTY_HOOKS);
 
 /**
  * Base class giving a runtime-mutable hook list.
@@ -323,11 +335,158 @@ function reportHookFailure(hook: Hook, event: HookEvent, err: unknown): void {
  * such as the synchronous `Router.route`; a rejection can then only be reported as a warning.
  * `dispatchAsync` waits and applies `raiseErrors` to it.
  */
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return typeof (value as PromiseLike<unknown> | null | undefined)?.then === "function";
+}
+
+/**
+ * Python's `float()` read of a string, or null for a string `float()` rejects.
+ *
+ * `Number()` is looser in both directions: it reads `"inf"` as NaN where `float()` reads infinity,
+ * and it reads `"0x10"` as 16 where `float()` raises. Decimal, exponent and the `inf`/`nan`
+ * spellings are what a JSON body can hold; a `_`-grouped digit like `"1_000"`, which CPython does
+ * read, is refused here as unconvertible rather than passed through `Number()`, which gives NaN.
+ */
+function floatFromText(text: string): number | null {
+  const body = text.trim().toLowerCase();
+  if (body === "nan" || body === "+nan" || body === "-nan") return NaN;
+  if (/^[+-]?(inf|infinity)$/.test(body)) return body.startsWith("-") ? -Infinity : Infinity;
+  if (!/^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(body)) return null;
+  return Number(body);
+}
+
+/**
+ * The `hooksTimeout` of one call, in seconds: a positive finite number, or null for "no limit".
+ * Port of `laya/hooks.py::validate_timeout` (hooks.py:251-285), whose refusals
+ * `laya-java/fixtures/hooks.json` records under `timeouts`.
+ *
+ * The port had no gate at all -- `typeof value === "number" ? value * 1000 : null` -- so it
+ * installed deadlines the reference refuses to install, and skipped the deadline for everything
+ * not already a number. Measured on the built port with a hook whose `onPredictStart` never
+ * settles, against the same table CPython's `validate_timeout` answers:
+ *
+ *     hooksTimeout   the reference                          laya-ts (before)
+ *     0              ValueError, `got 0`                    TimeoutError at 1 ms; the hook never ran
+ *     -1             ValueError, `got -1`                   TimeoutError at 2 ms
+ *     NaN            ValueError, `got nan`                  TimeoutError at 2 ms
+ *     Infinity       ValueError, `got inf`                  TimeoutError at 1 ms
+ *     true           ValueError, `not a bool; got True`     no deadline, the hook runs unbounded
+ *     [1]            ValueError, `got [1]`                  no deadline
+ *     {"a": 1}       ValueError, `got {'a': 1}`             no deadline
+ *     "0.5"          a 0.5 s deadline                       no deadline
+ *
+ * `setTimeout(0)` fires on the next tick and `setTimeout(-1000)` fires after 1 ms (Node warns
+ * `TimeoutNegativeWarning` and clamps), so a zero or negative timeout is not a missing deadline
+ * but an instant one: every hook call fails with a `TimeoutError` naming a deadline of `0s` that
+ * no caller asked for, and with `hooksRaise: false` the prediction still completes and reports the
+ * fake timeout as a warning. That is exactly the race Python's docstring refuses to leave to
+ * `thread.join`. The non-number rows are the quieter half: a `hooksTimeout` read from a config
+ * body as a string or a nested object silently became "no limit".
+ */
+export function validateHooksTimeout(value: unknown): number | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "boolean") {
+    // `float(True)` is 1.0, so a bool would otherwise install a one-second deadline on every
+    // hook call. Refused as a wrong type, not as a non-positive number.
+    throw new Error(
+      `hooks_timeout must be a positive finite number or None, not a bool; got ${pyRepr(value)}`,
+    );
+  }
+  let seconds: number | null;
+  if (typeof value === "number") seconds = value;
+  else if (typeof value === "bigint") seconds = Number(value);
+  else if (typeof value === "string") {
+    const read = floatFromText(value);
+    if (read === null) {
+      // The message `float()` itself raises; the reference lets it escape from the coercion.
+      throw new Error(`could not convert string to float: ${pyRepr(value)}`);
+    }
+    seconds = read;
+  } else seconds = null;
+  if (seconds === null) {
+    // A list, an object, a function: `float()` raises TypeError, which the reference catches and
+    // re-raises as the same ValueError every other bad timeout gets.
+    throw new Error(`hooks_timeout must be a positive finite number or None; got ${pyRepr(value)}`);
+  }
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    throw new Error(`hooks_timeout must be a positive finite number or None; got ${pyRepr(value)}`);
+  }
+  return seconds;
+}
+
+function trimTrailingZeros(decimal: string): string {
+  const dot = decimal.indexOf(".");
+  if (dot < 0) return decimal;
+  let end = decimal.length;
+  while (end > 0 && decimal.charAt(end - 1) === "0") end--;
+  if (end > 0 && decimal.charAt(end - 1) === ".") end--;
+  return decimal.slice(0, end);
+}
+
+/** Seconds the way CPython prints `"%g"`: `exceeded 0.05s` and `exceeded 1s`, not `1.0s`. */
+function formatTimeoutSeconds(timeoutMs: number): string {
+  const value = timeoutMs / 1000;
+  if (!Number.isFinite(value)) return String(value);
+  const scientific = value.toExponential(5);
+  const marker = scientific.indexOf("e");
+  if (marker < 0) return scientific;
+  const exponent = Number(scientific.slice(marker + 1));
+  if (exponent < -4 || exponent >= 6) {
+    const sign = exponent < 0 ? "-" : "+";
+    return (
+      trimTrailingZeros(scientific.slice(0, marker)) +
+      `e${sign}${String(Math.abs(exponent)).padStart(2, "0")}`
+    );
+  }
+  return trimTrailingZeros(value.toFixed(5 - exponent));
+}
+
+/** JS has no `TimeoutError` class; Python raises that builtin, so the name is set to match. */
+function hookTimeoutError(operationName: string, timeoutMs: number): Error {
+  const err = new Error(`laya: hook ${operationName} exceeded ${formatTimeoutSeconds(timeoutMs)}s`);
+  err.name = "TimeoutError";
+  return err;
+}
+
+/**
+ * Await one hook result. The return value is discarded: nothing reads it.
+ *
+ * A non-thenable has already finished, so a configured timeout starts no timer. A thenable is
+ * raced against `timeoutMs`, and the timer is cleared whether the hook settles or the deadline
+ * wins. The deadline matches Python: `TimeoutError`, `laya: hook <Class.event> exceeded <N>s`.
+ */
+async function runWithTimeout(
+  result: unknown,
+  timeoutMs: number | null,
+  operationName: string,
+): Promise<void> {
+  if (timeoutMs === null || timeoutMs === undefined) {
+    await result;
+    return;
+  }
+  if (!isThenable(result)) return;
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      result,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(hookTimeoutError(operationName, timeoutMs));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 export function dispatch(
   hooks: Hook[],
   event: HookEvent,
   ctx: PredictContext,
-  opts: { raiseErrors?: boolean } = {},
+  opts: { raiseErrors?: boolean; timeoutMs?: number | null; hook?: Hook } = {},
 ): void {
   const raiseErrors = opts.raiseErrors ?? true;
   for (const hook of hooks) {
@@ -335,7 +494,7 @@ export function dispatch(
     if (typeof method !== "function") continue;
     try {
       const result: unknown = method.call(hook, ctx);
-      if (typeof (result as PromiseLike<unknown> | null)?.then === "function") {
+      if (isThenable(result)) {
         Promise.resolve(result).catch((err) => reportHookFailure(hook, event, err));
       }
     } catch (err) {
@@ -351,14 +510,16 @@ export async function dispatchAsync(
   hooks: Hook[],
   event: HookEvent,
   ctx: PredictContext,
-  opts: { raiseErrors?: boolean } = {},
+  opts: { raiseErrors?: boolean; timeoutMs?: number | null; hook?: Hook } = {},
 ): Promise<void> {
+  const timeoutMs = opts.timeoutMs ?? null;
   const raiseErrors = opts.raiseErrors ?? true;
   for (const hook of hooks) {
     const method = hook?.[event];
     if (typeof method !== "function") continue;
+    const operationName = `${(hook as object)?.constructor?.name ?? "hook"}.${event}`;
     try {
-      await method.call(hook, ctx);
+      await runWithTimeout(method.call(hook, ctx), timeoutMs, operationName);
     } catch (err) {
       if (raiseErrors) throw err;
       reportHookFailure(hook, event, err);

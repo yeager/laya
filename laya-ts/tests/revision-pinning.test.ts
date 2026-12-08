@@ -5,10 +5,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "../src/agent.js";
 import { Router } from "../src/router.js";
-import { PINNED_REVISIONS, createNodeProvider, loadNodeBundle, loadWebBundle, resolveRevision } from "../src/providers.js";
+import { PINNED_REVISIONS, createNodeProvider, createWebProvider, loadNodeBundle, loadWebBundle, resolveRevision } from "../src/providers.js";
 
 const fakeProvider = () => ({
-  async runEncoder(_b: any) { return { lastHidden: [[1, 0], [0, 1]] }; },
+  async runEncoder(_b: any) { return { lastHidden: [[[1, 0], [0, 1]]] }; },
   async runHead(_h: any) { return { logits: [[2, 0]], act: [[3, 0]] }; },
 });
 
@@ -164,6 +164,36 @@ describe("loadNodeBundle expectedSha256", () => {
       expectedSha256: { "encoder.onnx": "0".repeat(64) },
     })).rejects.toThrow(/SHA-256 mismatch/);
   });
+
+  // A pin that is not a {artifact: digest} map yields no keys, so every loader would skip the
+  // integrity check it was handed and load tampered weights in silence. `laya/revisions.py`
+  // refuses the same shapes; the port now does too.
+  it("a pin that is not a map is refused instead of verifying nothing", async () => {
+    const dir = makeCheckpoint({ ...cfgFile, "model.bin": new TextEncoder().encode("weights") });
+    for (const notAMap of ["a".repeat(64), 5, 0, true, false, ["a".repeat(64)]]) {
+      await expect(loadNodeBundle(dir, { expectedSha256: notAMap as any }))
+        .rejects.toThrow(/expected_sha256 must be a mapping of artifact paths to digests/);
+      await expect(createNodeProvider(dir, { expectedSha256: notAMap as any }))
+        .rejects.toThrow(/expected_sha256 must be a mapping/);
+      await expect(loadWebBundle("https://example.com/m", { expectedSha256: notAMap as any }))
+        .rejects.toThrow(/expected_sha256 must be a mapping/);
+      await expect(createWebProvider("https://example.com/m", { expectedSha256: notAMap as any }))
+        .rejects.toThrow(/expected_sha256 must be a mapping/);
+    }
+  });
+
+  it("absent and empty pins keep their distinct meanings", async () => {
+    const dir = makeCheckpoint(cfgFile);
+    for (const notPinned of [undefined, null]) {
+      expect((await loadNodeBundle(dir, { expectedSha256: notPinned as any })).dir).toBe(dir);
+    }
+    const weights = new TextEncoder().encode("weights");
+    const withWeights = makeCheckpoint({ ...cfgFile, "model.bin": weights });
+    expect((await loadNodeBundle(withWeights, { expectedSha256: {} })).dir).toBe(withWeights);
+    expect((await loadNodeBundle(withWeights, {
+      expectedSha256: { "model.bin": sha256(weights) },
+    })).dir).toBe(withWeights);
+  });
 });
 
 describe("revision plumbing", () => {
@@ -183,5 +213,176 @@ describe("revision plumbing", () => {
     expect(router.revisions["typed-decisions"]).toBe("typed-sha");
     expect(new Router().revision).toBeNull();
     expect(new Router().revisions).toEqual({});
+  });
+
+  it("a null or blank per-model revision inherits Router.revision, as Python does", async () => {
+    const captured: Array<Record<string, unknown> | undefined> = [];
+    const spy = vi.spyOn(Agent, "load").mockImplementation(async (_repo, opts) => {
+      captured.push(opts);
+      return new Agent({ provider: fakeProvider(), cfg: {} });
+    });
+    try {
+      for (const revisions of [{ english: null }, { english: "" }, { english: "   " }, {}, { english: "own-sha" }]) {
+        await new Router({ revision: "shared-sha", revisions }).load("english");
+      }
+      await new Router({ revision: "   " }).load("english");
+      expect(captured.map((opts) => opts?.revision)).toEqual(
+        ["shared-sha", "shared-sha", "shared-sha", "shared-sha", "own-sha", undefined],
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe("Router digest tests", () => {
+  it("Router normalises digest keys like revision keys", () => {
+    const router = new Router({
+      sha256Digests: { ml: { "w.bin": "a".repeat(64) }, typed: null },
+    });
+    expect(Object.keys(router.sha256Digests).sort()).toEqual(["multilingual", "typed-decisions"]);
+    expect(router.sha256_digests).toBe(router.sha256Digests);
+    expect(new Router().sha256Digests).toEqual({});
+  });
+
+  it("snake_case sha256_digests alias is accepted", () => {
+    const router = new Router({
+      sha256_digests: { en: { "w.bin": "a".repeat(64) } },
+    });
+    expect(router.sha256Digests.english).toEqual({ "w.bin": "a".repeat(64) });
+  });
+
+  it("misspelled model fails at construction", () => {
+    expect(() => new Router({ sha256Digests: { engligh: { "w.bin": "a".repeat(64) } } }))
+      .toThrow(/unknown model "engligh"/);
+  });
+
+  it("each checkpoint gets its own expectedSha256 map upon load", async () => {
+    const captured: Array<{ repo: string; opts: Record<string, unknown> | undefined }> = [];
+    const spy = vi.spyOn(Agent, "load").mockImplementation(async (repo, opts) => {
+      captured.push({ repo, opts });
+      return new Agent({ provider: fakeProvider(), cfg: {} });
+    });
+    try {
+      const router = new Router({
+        sha256Digests: {
+          english: { "model.safetensors": "a".repeat(64) },
+          multilingual: { "model.safetensors": "b".repeat(64) },
+        },
+      });
+      await router.load("english");
+      await router.load("multilingual");
+      expect(captured[0].opts?.expectedSha256).toEqual({ "model.safetensors": "a".repeat(64) });
+      expect(captured[1].opts?.expectedSha256).toEqual({ "model.safetensors": "b".repeat(64) });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("unlisted checkpoint is left without expectedSha256", async () => {
+    const captured: Array<{ repo: string; opts: Record<string, unknown> | undefined }> = [];
+    const spy = vi.spyOn(Agent, "load").mockImplementation(async (repo, opts) => {
+      captured.push({ repo, opts });
+      return new Agent({ provider: fakeProvider(), cfg: {} });
+    });
+    try {
+      const router = new Router({
+        sha256Digests: { multilingual: { "model.safetensors": "b".repeat(64) } },
+      });
+      await router.load("english");
+      expect(captured[0].opts?.expectedSha256).toBeUndefined();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("none/null entry passes an empty map to mask environment defaults", async () => {
+    const captured: Array<{ repo: string; opts: Record<string, unknown> | undefined }> = [];
+    const spy = vi.spyOn(Agent, "load").mockImplementation(async (repo, opts) => {
+      captured.push({ repo, opts });
+      return new Agent({ provider: fakeProvider(), cfg: {} });
+    });
+    try {
+      const router = new Router({
+        sha256Digests: { english: null },
+      });
+      await router.load("english");
+      expect(captured[0].opts?.expectedSha256).toEqual({});
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe("Router env digest tests", () => {
+  const origEnv = process.env["LAYA_SHA256_DIGESTS"];
+
+  afterEach(() => {
+    if (origEnv === undefined) {
+      delete process.env["LAYA_SHA256_DIGESTS"];
+    } else {
+      process.env["LAYA_SHA256_DIGESTS"] = origEnv;
+    }
+  });
+
+  it("flat map is left to underlying provider", () => {
+    process.env["LAYA_SHA256_DIGESTS"] = JSON.stringify({ "model.safetensors": "a".repeat(64) });
+    const router = new Router();
+    expect(router.sha256Digests).toEqual({});
+  });
+
+  it("nested map is split per checkpoint and unlisted models default to {}", () => {
+    const engDigests = { "model.safetensors": "a".repeat(64) };
+    const multiDigests = { "model.safetensors": "b".repeat(64) };
+    process.env["LAYA_SHA256_DIGESTS"] = JSON.stringify({
+      english: engDigests,
+      multilingual: multiDigests,
+    });
+    const router = new Router();
+    expect(Object.keys(router.sha256Digests).sort()).toEqual(["english", "multilingual", "typed-decisions"]);
+    expect(router.sha256Digests.english).toEqual(engDigests);
+    expect(router.sha256Digests.multilingual).toEqual(multiDigests);
+    expect(router.sha256Digests["typed-decisions"]).toEqual({});
+  });
+
+  it("nested map keys are normalised", () => {
+    const engDigests = { "model.safetensors": "a".repeat(64) };
+    process.env["LAYA_SHA256_DIGESTS"] = JSON.stringify({ en: engDigests });
+    const router = new Router();
+    expect(router.sha256Digests.english).toEqual(engDigests);
+  });
+
+  it("constructor argument wins for the checkpoint it names", () => {
+    const engDigests = { "model.safetensors": "a".repeat(64) };
+    const multiDigests = { "model.safetensors": "b".repeat(64) };
+    process.env["LAYA_SHA256_DIGESTS"] = JSON.stringify({
+      english: engDigests,
+      multilingual: multiDigests,
+    });
+    const router = new Router({
+      sha256Digests: { english: { "model.safetensors": "c".repeat(64) } },
+    });
+    expect(router.sha256Digests.english).toEqual({ "model.safetensors": "c".repeat(64) });
+    expect(router.sha256Digests.multilingual).toEqual(multiDigests);
+  });
+
+  it("misspelled key in environment fails at construction", () => {
+    process.env["LAYA_SHA256_DIGESTS"] = JSON.stringify({ engligh: { "w.bin": "a".repeat(64) } });
+    expect(() => new Router()).toThrow(/unknown model "engligh"/);
+  });
+
+  it("mixed artifact and model keys fail rather than guess", () => {
+    process.env["LAYA_SHA256_DIGESTS"] = JSON.stringify({
+      "model.safetensors": "a".repeat(64),
+      english: { "model.safetensors": "a".repeat(64) },
+    });
+    expect(() => new Router()).toThrow(/LAYA_SHA256_DIGESTS/);
+  });
+
+  it("unparseable environment returns empty without throwing", () => {
+    for (const val of ["", "   ", "{not json", "[]", '"digests"', "{}"]) {
+      process.env["LAYA_SHA256_DIGESTS"] = val;
+      expect(new Router().sha256Digests).toEqual({});
+    }
   });
 });

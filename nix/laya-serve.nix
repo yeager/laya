@@ -44,6 +44,17 @@ in
       description = "TCP port to listen on.";
     };
 
+    rootPath = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "/laya";
+      description = ''
+        Public URL prefix used by FastAPI behind a reverse proxy (sets
+        `LAYA_ROOT_PATH`). The proxy should strip this prefix before forwarding
+        requests. null leaves the root path empty.
+      '';
+    };
+
     device = lib.mkOption {
       type = lib.types.str;
       default = "cuda";
@@ -61,13 +72,13 @@ in
         `laya.agent`, not here: `tests/test_packaging.py` reads them out of the
         runtime and fails if this text drifts from it, which is why there is no
         `enum` on this option. The recognised spellings are `fp16`, `float16`,
-        `bf16` and `bfloat16` — the first two name one dtype and the last two
-        another. Anything else is ignored rather than an error, and the
-        checkpoint's own choice stays in force.
+        `bf16`, `bfloat16`, `fp32` and `float32` — each pair names one dtype,
+        and `fp32`/`float32` turn autocast off. Anything else is an error: the
+        service fails at load instead of serving the checkpoint's own choice.
 
-        The type allows any single token but refuses whitespace, which is not
-        style: the runtime lower-cases the value and then compares it without
-        trimming, so a trailing space keeps full precision and says nothing.
+        The type allows any single token but refuses whitespace. The runtime
+        trims and lower-cases the value, so a stray space would change nothing;
+        the type keeps what this module writes identical to what it reads.
         null leaves every CUDA checkpoint on its own `amp_dtype`.
       '';
     };
@@ -146,6 +157,18 @@ in
       description = "Build the checkpoints at startup rather than lazily on first request.";
     };
 
+    idleUnloadSeconds = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.unsigned;
+      default = null;
+      example = 300;
+      description = ''
+        Unload resident checkpoints after this many idle seconds (sets
+        `LAYA_IDLE_UNLOAD_SECONDS`). The next request pays a cold load.
+        Zero disables unloading; null leaves the server's default, also off.
+        Device caches are released, but the process allocator may retain RAM pages.
+      '';
+    };
+
     threads = lib.mkOption {
       type = lib.types.nullOr lib.types.ints.positive;
       default = null;
@@ -192,6 +215,22 @@ in
       '';
     };
 
+    bodyReadTimeout = lib.mkOption {
+      type = lib.types.nullOr lib.types.numbers.positive;
+      default = null;
+      example = 30;
+      description = ''
+        Seconds a request may spend delivering its body (sets
+        `LAYA_BODY_READ_TIMEOUT`). Admission is taken before the body is read, so
+        a client that opens a connection, sends a request head and then stops
+        writing holds one of `maxConcurrent`'s slots for as long as it stays
+        connected; past this deadline the server answers 408 and gives the slot
+        back. Raise it for clients on links slower than a few kilobytes a second,
+        lower it to turn a stalled upload into a refusal faster. null leaves the
+        server's own default (10 seconds).
+      '';
+    };
+
     maxLoaded = lib.mkOption {
       type = lib.types.nullOr lib.types.ints.positive;
       default = null;
@@ -216,6 +255,32 @@ in
       '';
     };
 
+    maxBatchTokens = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      example = 262144;
+      description = ''
+        Tokens one /v1/systemone/batch FORWARD PASS may collate -- states x
+        questions x the row width (sets `LAYA_MAX_BATCH_TOKENS`). A larger batch
+        is split across several passes, not refused. null leaves the server's own
+        default.
+      '';
+    };
+
+    tournamentGroup = lib.mkOption {
+      type = lib.types.nullOr (lib.types.ints.between 2 100);
+      default = null;
+      example = 16;
+      description = ''
+        Answer a `choice` with more options than this by elimination, in groups
+        of this size, on /v1/systemone and /v1/systemone/batch (sets
+        `LAYA_TOURNAMENT_GROUP`), and raise their option cap from 100 to 255.
+        Every option still comes back in `probabilities`; one eliminated in an
+        earlier round carries 0.0. null leaves it off, so every choice is read
+        in one pass as before.
+      '';
+    };
+
     revision = lib.mkOption {
       type = lib.types.nullOr (lib.types.strMatching "[A-Za-z0-9._/-]+");
       default = null;
@@ -231,6 +296,55 @@ in
       type = lib.types.bool;
       default = false;
       description = "Let the router auto-select the typed-decisions checkpoint when question ids match its workflows.";
+    };
+
+    jevStrict = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Project every `/v1/systemone` answer onto the strict Jev wire contract
+        (sets `LAYA_JEV_STRICT`): only the fields the vendor Jev API itself
+        returns — `model`/`answers`/`usage` at the root, the contracted keys per
+        answer, and a two-key `usage`. Nothing is recomputed; every value is the
+        one the result already carries. A client that validates the response
+        against the contract with no extra fields rejects the full payload, so
+        this makes the server usable with such clients; OpenClaw's
+        `@openclaw/typesafe` decision provider is one. Default off, full payload
+        unchanged.
+      '';
+    };
+
+    extraModels = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = ''{"my-checkpoint": "/var/lib/laya/my-checkpoint"}'';
+      description = ''
+        Checkpoints to register beside the bundled ones (sets
+        `LAYA_EXTRA_MODELS`), as a JSON object mapping a name to its source: a
+        Hub repo id, a local checkpoint directory, or a `["repo", "subfolder"]`
+        pair. A name matching a bundled checkpoint re-points it, which is how a
+        fine-tune is served under `english` without a code change. The server
+        parses and validates this at startup and refuses to start on a malformed
+        value or a name it will not accept, so this module passes it through
+        rather than restating the rules. null registers nothing.
+      '';
+    };
+
+    defaultModel = lib.mkOption {
+      type = lib.types.nullOr (lib.types.strMatching "[A-Za-z0-9._/-]+");
+      default = null;
+      example = "multilingual";
+      description = ''
+        Checkpoint a state with no language evidence falls back to (sets
+        `LAYA_DEFAULT_MODEL`): text with no letters at all, or Latin script too
+        short to identify a language. Set it to `english` when most traffic
+        on this host is English. Text the detector can place is routed on
+        what it detects, so this is a fallback and not a pin. The spellings
+        accepted, and the aliases among them, are laya's own -- the server
+        checks the value against them at startup and refuses to start on a name
+        it does not know, so this module deliberately lists none. null leaves
+        laya's default, which is `multilingual`.
+      '';
     };
 
     apiKeyFile = lib.mkOption {
@@ -271,13 +385,20 @@ in
         LAYA_PRELOAD = if cfg.preload then "1" else "0";
         LAYA_MODELS = lib.concatStringsSep "," cfg.models;
         LAYA_AUTO_TASK = if cfg.autoTaskDetection then "1" else "0";
+        LAYA_JEV_STRICT = if cfg.jevStrict then "1" else "0";
       } // lib.optionalAttrs (cfg.threads != null) {
         LAYA_THREADS = toString cfg.threads;
         OMP_NUM_THREADS = toString cfg.threads;
+      } // lib.optionalAttrs (cfg.idleUnloadSeconds != null) {
+        LAYA_IDLE_UNLOAD_SECONDS = toString cfg.idleUnloadSeconds;
+      } // lib.optionalAttrs (cfg.rootPath != null) {
+        LAYA_ROOT_PATH = cfg.rootPath;
       } // lib.optionalAttrs (cfg.logLevel != null) {
         LAYA_LOG_LEVEL = cfg.logLevel;
       } // lib.optionalAttrs (cfg.maxConcurrent != null) {
         LAYA_MAX_CONCURRENT = toString cfg.maxConcurrent;
+      } // lib.optionalAttrs (cfg.bodyReadTimeout != null) {
+        LAYA_BODY_READ_TIMEOUT = toString cfg.bodyReadTimeout;
       } // lib.optionalAttrs (cfg.cudaAmp != null) {
         LAYA_CUDA_AMP = cfg.cudaAmp;
       } // lib.optionalAttrs (cfg.cpuAmp != null) {
@@ -288,8 +409,16 @@ in
         LAYA_MAX_LOADED = toString cfg.maxLoaded;
       } // lib.optionalAttrs (cfg.maxTokenBudget != null) {
         LAYA_MAX_TOKEN_BUDGET = toString cfg.maxTokenBudget;
+      } // lib.optionalAttrs (cfg.maxBatchTokens != null) {
+        LAYA_MAX_BATCH_TOKENS = toString cfg.maxBatchTokens;
+      } // lib.optionalAttrs (cfg.tournamentGroup != null) {
+        LAYA_TOURNAMENT_GROUP = toString cfg.tournamentGroup;
       } // lib.optionalAttrs (cfg.revision != null) {
         LAYA_REVISION = cfg.revision;
+      } // lib.optionalAttrs (cfg.extraModels != null) {
+        LAYA_EXTRA_MODELS = cfg.extraModels;
+      } // lib.optionalAttrs (cfg.defaultModel != null) {
+        LAYA_DEFAULT_MODEL = cfg.defaultModel;
       } // {
         HF_HOME = "/var/lib/${cfg.stateDirectory}/huggingface";
         # torch-bin bundles its own CUDA runtime but still needs the host

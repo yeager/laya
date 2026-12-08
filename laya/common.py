@@ -3,10 +3,12 @@ import json
 import math
 import os
 import threading
+import warnings
 from contextlib import nullcontext
 from contextvars import ContextVar
 from functools import wraps
-from typing import Dict, List, Optional, Union
+from numbers import Integral
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 import numpy as np
 import torch
@@ -17,6 +19,25 @@ from torch.utils.checkpoint import checkpoint
 QTYPES = {"choice": 0, "score": 1, "noul": 2}
 QTYPE_NAMES = {v: k for k, v in QTYPES.items()}
 _DEFAULT_NOUL_LABELS = {"false": "false", "true": "true"}
+
+
+def _autocast_enabled(device_type: str) -> bool:
+    """Whether an autocast scope covers `device_type`.
+
+    `torch.is_autocast_enabled` only accepted a `device_type` from torch 2.4; before that it
+    reported CUDA alone and CPU and MPS had no autocast to report. This package declares
+    `torch>=2.0.0`, so call the device-aware form where it exists and fall back otherwise,
+    using torch's separate CPU predicate.
+    """
+    try:
+        return torch.is_autocast_enabled(device_type)
+    except TypeError:
+        # torch < 2.4 took no `device_type`: the no-argument call reports CUDA alone, CPU has
+        # its own predicate, and MPS had no autocast to report.
+        if device_type == "cpu":
+            return torch.is_autocast_cpu_enabled()
+        return torch.is_autocast_enabled()
+
 
 # A fast tokenizer is not read-only: `truncation=True` / `padding=True` make it call
 # `enable_truncation` / `enable_padding`, which mutates the shared Rust object. One tokenizer is
@@ -80,8 +101,9 @@ def serialize_state(state: Union[str, dict, list]) -> str:
 def render_criterion(value) -> str:
     """Render one criterion value as text.
 
-    Strings pass through; anything structured (dict, list, number) becomes compact JSON, so a
-    rubric reads as JSON rather than a Python repr. Without this a dict-valued criterion
+    Strings pass through; anything structured (dict, list, number) becomes a single-line JSON
+    document with the default separators -- ``", "`` between members, ``": "`` before a value --
+    so a rubric reads as JSON rather than a Python repr. Without this a dict-valued criterion
     crashed `noul` outright and leaked `{'desc': ...}` into `choice` and `score` prompts.
     """
     if isinstance(value, str):
@@ -142,6 +164,8 @@ def build_sequence(
     truncate_left: bool = False,
     state_ids: Optional[List[int]] = None,
     return_stats: bool = False,
+    return_truncation_stats: bool = False,
+    return_layout: bool = False,
 ):
     """Format: [CLS] <type> instructions [SEP] [MASK] opt0 [MASK] opt1 ... [SEP] state [SEP].
 
@@ -151,6 +175,62 @@ def build_sequence(
     `return_stats` adds a third return value describing what the head budget did to the options:
     `options` (how many the question defines), `options_distinct` (how many still have a token
     span of their own) and `tokens_per_option` (the cap applied to each, or None when none was).
+
+    The state is clamped to whatever room is left after the head, so a long state loses tokens
+    here silently. `return_truncation_stats=True` adds one more return value, after the option
+    stats when both are asked for, reporting that clamp:
+
+        {"state_tokens": int, "state_tokens_used": int, "state_tokens_dropped": int,
+         "truncated": bool}
+
+    Callers cannot reconstruct this from the outside. The budget is in tokens, not characters,
+    and the room left for the state depends on `max_len`, `head_max_len`, the instruction and
+    the rendered options - so it moves per checkpoint and per question. A caller guessing with a
+    fixed character threshold is wrong in both directions: it reports truncation that did not
+    happen, and stays silent while evidence is being dropped (issue #174).
+
+    The question half is `build_head`; `state_room` reports how much of `max_len` is left for the
+    state after it, which is what a caller must size a window against.
+
+    `return_layout=True` adds one last return value, the parallel option layout from
+    `parallel_layout`: `{"position_ids": [...], "option_ids": [...]}`, one entry per token.
+    """
+    ids, markers, stats = build_head(tok, q, head_max_len, option_order=option_order)
+    head_len = len(ids)
+    room = max(0, max_len - len(ids) - 1)
+    if state_ids is None:
+        state_ids = encode_text(tok, serialize_state(state).replace(tok.mask_token, " "),
+                                add_special_tokens=False)["input_ids"]
+    # not state_ids[-room:]: with no room left, state_ids[-0:] is the whole state rather than none of it
+    st = state_ids[max(0, len(state_ids) - room):] if truncate_left else state_ids[:room]
+    ids = ids + st + [tok.sep_token_id]
+    # Laid out before the clamp: a dropped trailing option must not widen the last surviving span
+    layout = parallel_layout(markers, head_len, len(ids)) if return_layout else None
+    ids, markers = ids[:max_len], [m for m in markers if m < max_len]
+    extra = ()
+    if return_truncation_stats:
+        # `room` leaves space for the closing [SEP], so every token in `st` survives the [:max_len] clamp
+        extra = ({
+            "state_tokens": len(state_ids),
+            "state_tokens_used": len(st),
+            "state_tokens_dropped": len(state_ids) - len(st),
+            "truncated": len(st) < len(state_ids),
+        },)
+    if return_layout:
+        extra += ({k: v[:max_len] for k, v in layout.items()},)
+    if not return_stats:
+        return (ids, markers) + extra
+    return (ids, markers, stats) + extra
+
+
+def build_head(tok, q: Dict, head_max_len: int = 192, option_order: Optional[List[int]] = None):
+    """The question half of a sequence: `[CLS] <type> instructions [SEP] [MASK] opt0 [MASK] opt1 ... [SEP]`.
+
+    `build_sequence` appends the state to this and `state_room` measures what is left over for it,
+    so neither can disagree with the other about what the head costs.
+
+    Returns `(ids, markers, stats)`: the head token ids, the `[MASK]` position of each option in
+    `option_order`, and the stats dict `build_sequence` returns for `return_stats`.
     """
     mask_tok = tok.mask_token
     opts = render_options(q)
@@ -184,16 +264,6 @@ def build_sequence(
         markers.append(len(ids))
         ids.extend(o)
     ids.append(tok.sep_token_id)
-    room = max(0, max_len - len(ids) - 1)
-    if state_ids is None:
-        state_ids = encode_text(tok, serialize_state(state).replace(mask_tok, " "),
-                                add_special_tokens=False)["input_ids"]
-    # not state_ids[-room:]: with no room left, state_ids[-0:] is the whole state rather than none of it
-    st = state_ids[max(0, len(state_ids) - room):] if truncate_left else state_ids[:room]
-    ids = ids + st + [tok.sep_token_id]
-    ids, markers = ids[:max_len], [m for m in markers if m < max_len]
-    if not return_stats:
-        return ids, markers
     # Two options that share a prefix can come out of the cut as the same token span: the marker
     # count still matches the option count, so the guard in `Agent._encode_state` passes and
     # nothing downstream can tell that the question lost the ability to name them apart. Counted
@@ -206,6 +276,249 @@ def build_sequence(
         "tokens_per_option": per_option,
     }
 
+
+def parallel_layout(markers: List[int], head_len: int, length: int) -> Dict[str, List[int]]:
+    """Position ids and option ids that make the encoder blind to option order.
+
+    In the sequential layout option `s` sits at positions after option `s-1`, and every option
+    attends to every other, so where an option is listed changes its embedding: the slot logits
+    of five identical options spread by 3.59 (`tests/test_option_order.py`). Here every option
+    starts at the same position, the first one after the instruction's [SEP], and the head's
+    closing [SEP] and the state continue after the longest option. Together with
+    `parallel_option_masks`, which stops an option from attending to another, reordering the
+    options only reorders the marker embeddings.
+
+    `option_ids` is 0 for shared tokens (instruction, closing [SEP], state, padding) and `s + 1`
+    for the tokens of slot `s`, which runs from its [MASK] up to the next marker or, for the last
+    slot, up to the [SEP] at `head_len - 1`.
+    """
+    if not markers:
+        return {"position_ids": list(range(length)), "option_ids": [0] * length}
+    start = markers[0]
+    spans = list(zip(markers, markers[1:] + [head_len - 1]))
+    position_ids, option_ids = list(range(start)), [0] * start
+    for s, (a, b) in enumerate(spans):
+        position_ids += range(start, start + b - a)
+        option_ids += [s + 1] * (b - a)
+    after = start + max(b - a for a, b in spans)
+    position_ids += range(after, after + length - len(position_ids))
+    option_ids += [0] * (length - len(option_ids))
+    return {"position_ids": position_ids, "option_ids": option_ids}
+
+
+OPTION_LAYOUTS = ("sequential", "parallel")
+
+
+def uses_parallel_layout(cfg: Dict) -> bool:
+    """Whether a checkpoint config asks for the parallel option layout (`parallel_layout`).
+
+    The layout is a property of the weights -- a checkpoint trained on one layout reads the other
+    as a different input -- so it lives in the config, defaulting to the sequential layout every
+    published checkpoint was trained on. The parallel masks go through ModernBERT's per-layer-type
+    mask argument, which transformers 4.x does not have.
+    """
+    layout = cfg.get("option_layout", "sequential")
+    if layout not in OPTION_LAYOUTS:
+        raise ValueError("option_layout must be one of %s, got %r" % (", ".join(OPTION_LAYOUTS), layout))
+    if layout == "parallel":
+        import transformers
+        if int(transformers.__version__.split(".")[0]) < 5:
+            raise RuntimeError("option_layout='parallel' needs transformers>=5, found %s" % transformers.__version__)
+    return layout == "parallel"
+
+
+def parallel_option_masks(attention_mask: torch.Tensor, position_ids: torch.Tensor, option_ids: torch.Tensor,
+                          sliding_window: Optional[int]) -> Dict[str, torch.Tensor]:
+    """Per-layer-type boolean attention masks for the parallel layout (`parallel_layout`).
+
+    A token attends to every real token except those of a *different* option. ModernBERT's local
+    layers keep their window, measured in position ids rather than sequence index: options share
+    positions, so a sequence-index window would let slot 0 see more of the state than slot 3.
+    Returned in the `{"full_attention": ..., "sliding_attention": ...}` form ModernBERT takes
+    in place of a padding mask; each mask is `[batch, 1, query, key]`, True where attention is allowed.
+    """
+    keys = attention_mask.bool()[:, None, :]
+    other_option = (option_ids[:, :, None] > 0) & (option_ids[:, None, :] > 0) \
+        & (option_ids[:, :, None] != option_ids[:, None, :])
+    full = keys & ~other_option
+    masks = {"full_attention": full[:, None]}
+    if sliding_window is not None:
+        near = (position_ids[:, :, None] - position_ids[:, None, :]).abs() <= sliding_window
+        masks["sliding_attention"] = (full & near)[:, None]
+    return masks
+
+
+def state_room(tok, q: Dict, max_len: int = 512, head_max_len: int = 192) -> int:
+    """How many state tokens `q` leaves inside `max_len`, which is what `build_sequence` keeps.
+
+    The head is the question's own -- its instructions plus one `[MASK]`-prefixed span per option --
+    so a question with many options leaves less room for the state than one with two, and two
+    questions in the same request do not have to leave the same amount. Anything past the return
+    value is cut off (the start is kept, or the end for a conversation turn list).
+    """
+    head, _, _ = build_head(tok, q, head_max_len)
+    return max(0, max_len - len(head) - 1)          # -1 for the [SEP] that closes the state
+
+
+#: How far the DEFAULT window may be cut before `window_budget` says so. A small clamp is ordinary
+#: and warning about it would be noise; a large one multiplies the number of forward passes by the
+#: same factor, which a caller needs to be told about because nothing in their code implies it. 2x
+#: is the point where the scan costs at least twice what the caller would estimate from `max_len`.
+_WINDOW_CLAMP_WARN_RATIO = 2
+
+# How much capping the window may multiply the window count before `window_batch_cap` starts
+# chunking. Under this, chunking would cost the single-shared-pass property for no real protection.
+_WINDOW_BATCH_BLOWUP = 2
+
+def window_budget(tok, questions, max_len: int = 512, head_max_len: int = 192,
+                  window: Optional[int] = None, stride: Optional[int] = None):
+    """Window size and stride for scanning a state that is longer than one sequence.
+
+    `predict_long` decodes each token window back to text and scores it as an ordinary state, so a
+    window wider than the room the questions leave is re-truncated by `build_sequence` on the way
+    in: the tail of every window reaches no model, while the reported span says it did. The window
+    is therefore capped at `state_room`, and at the *smallest* room of `questions`, because the
+    windows are one list of states scored for every question in shared forward passes -- a window
+    sized for the roomiest question would be cut short for the tightest one, and the offsets
+    reported on its answers would mean something different per question. With no questions there is
+    nothing to fit, so the caller's window (or the checkpoint default) stands. That default is
+    `max(64, max_len - head_max_len - 8)`: the state budget the config leaves, with a 64-token
+    floor under it, so a widened `head_max_len` stops shrinking it there.
+
+    `questions` are internal question dicts, as `Agent._to_internal` returns them.
+
+    An explicit `window` wider than the room is clamped to it with a `RuntimeWarning`, since a
+    scan at the requested size cannot read what it claims to. A `stride` past the effective window
+    is refused: the tokens between two windows would be read by neither, which is the failure
+    `predict_long` exists to prevent. The default stride keeps its 50% overlap of the *effective*
+    window, so a span near a boundary still lands whole inside some window; an explicit stride
+    equal to the window still reads every token, with no overlap to catch a span that straddles a
+    boundary.
+
+    Returns `(window, stride, room)`.
+    """
+    rooms = [state_room(tok, q, max_len, head_max_len) for q in questions]
+    requested = window if (window and window > 0) else max(64, max_len - head_max_len - 8)
+    size = requested
+    room = min(rooms) if rooms else size
+    if room <= 0:
+        raise ValueError(
+            "predict_long: the questions' options fill the whole sequence (max_len=%d,"
+            " head_max_len=%d), leaving no room for the state; no window can carry any of it."
+            " A label set this large is what laya.shortlist.predict_shortlist is for"
+            % (max_len, head_max_len))
+    if size > room:
+        if window and window > 0:
+            warnings.warn(
+                "laya: predict_long: window=%d is wider than the %d state tokens these questions"
+                " leave inside max_len=%d, so every window would be truncated to %d on the way to"
+                " the model; scanning with window=%d instead" % (size, room, max_len, room, room),
+                RuntimeWarning, stacklevel=3)
+        elif size >= room * _WINDOW_CLAMP_WARN_RATIO:
+            # The DEFAULT window was cut, and cut hard. Capping it is what stops the tail of every
+            # window reaching no model, but it is not free and it must not be silent: the scan now
+            # needs about `size / room` times as many windows, each one a full forward pass, and
+            # nothing in the caller's code says why. Measured on the English checkpoint with 100
+            # four-word options: room 102 of max_len 512, so the question head alone is 409 tokens,
+            # the window falls 312 -> 102 and the scan goes 11 windows -> 36, a 3.1x wall-clock
+            # increase (1902 ms -> 5858 ms) for the same document.
+            #
+            # The cost is not the capping, it is the shape of the request: 80% of every sequence is
+            # the question, and because the encoder is bidirectional the head cannot be computed
+            # once and reused -- its representations depend on the state it is paired with. So the
+            # warning names the real remedy rather than only reporting the clamp.
+            warnings.warn(
+                "laya: predict_long: these questions leave only %d of max_len=%d for the state"
+                " (their heads take the rest), so the scan window is capped %d -> %d and roughly"
+                " %.1fx as many windows -- each a full forward pass -- are needed to read the"
+                " document. Fewer or shorter options, a larger max_len, or"
+                " laya.shortlist.predict_shortlist for a large label set will all cost less than"
+                " scanning at this width" % (room, max_len, size, room, size / room),
+                RuntimeWarning, stacklevel=3)
+        size = room
+    step = stride if (stride and stride > 0) else max(1, size // 2)
+    if step > size:
+        if size < requested and stride and stride <= requested:
+            # The window the caller asked for was reduced above, and their stride was valid for the
+            # window they asked for -- so this is the library's clamp, not their mistake. Reducing
+            # the stride to match keeps the no-gap guarantee without making a self-consistent pair
+            # of arguments an error. A stride that overshot the *requested* window is still refused
+            # below, because that one really is the caller's.
+            warnings.warn(
+                "laya: predict_long: stride=%d was a 50%% step for the window=%d you asked for, but"
+                " the window was reduced to %d to fit the room these questions leave; scanning with"
+                " stride=%d instead" % (step, requested, size, max(1, size // 2)),
+                RuntimeWarning, stacklevel=3)
+            step = max(1, size // 2)
+        else:
+            raise ValueError(
+                "predict_long: stride=%d steps past the %d-token window%s, so %d tokens between"
+                " every pair of windows would be read by no window at all; pass stride <= %d"
+                % (step, size, " these questions leave room for" if size < requested else "",
+                   step - size, size))
+    return size, step, room
+
+
+
+def check_batch_size(batch_size: Any) -> Optional[int]:
+    """Validate the per-call `batch_size` cap before the chunker has to spend it.
+
+    `batch_size` counts states per forward pass, and the batch loop uses it as a `range()` step.
+    A `float` -- what a JSON `2.0` parses to, and what `n / 2` yields -- reached `range()` and came
+    back as the interpreter's own `'float' object cannot be interpreted as an integer`; a `str` was
+    compared to zero first and leaked `'>' not supported between instances of 'str' and 'int'`;
+    `True` is an `int` to `range()`, so it silently capped every pass at one state and switched
+    `sort_by_length` off, because that knob's own gate is `1 < chunk`. `laya/shortlist.py`,
+    `laya/mcp/tools.py` and `laya/serve.py` already refuse these shapes; the two `predict_batch`
+    entry points and `window_batch_cap` did not, so a Python caller -- the documented route, and
+    the one with no schema in front of it -- met the raw `TypeError` instead of the named refusal.
+
+    `None`, `0` and a negative integer are **not** refused: they mean "no cap", the chunker uses
+    `len(states)` and `window_batch_cap` returns `None`. That is pinned, not incidental --
+    `laya-java/fixtures/window_plan.json`'s `batch_cap` grid replays `(None, 0, -1, 1, 8)` through
+    the Java, Go, C# and C++ ports, and those ports take a typed `int` whose zero and negative
+    values are their own "unset", so refusing here would move the oracle for every port while
+    helping no caller. Anything with `__index__` is accepted, a `numpy.int64` among them, for the
+    same reason `ece_score` in this module gives: a value `range()` can spend is a value worth
+    accepting. A `bool` is refused even though it is an `int`, because `True` is not a count that
+    anyone meant to pass.
+    """
+    if batch_size is None:
+        return None
+    if isinstance(batch_size, bool) or not isinstance(batch_size, Integral):
+        raise ValueError("batch_size must be an integer count of states, got %r" % (batch_size,))
+    return int(batch_size)
+
+
+def window_batch_cap(n_windows: int, window: int, config_budget: int,
+                     batch_size: Optional[int] = None) -> Optional[int]:
+    """Keep one forward pass no wider than the un-capped scan's would have been -- but only when
+    capping the window has multiplied the window count enough to matter.
+
+    Capping the window at the room the questions leave multiplies the number of windows on exactly
+    the inputs it targets: measured, a 4 561-token document at 120 options goes from 29 windows of
+    312 tokens to roughly 413 of 23. `predict_batch` with `batch_size=None` puts every state in one
+    forward pass, so a caller who passed no `batch_size` would go from a 29-row pass to a 413-row one
+    at `max_len` width -- a plausible out-of-memory on an input that used to fit.
+
+    Sending every window in one run is also a deliberate property (`ONNXAgent` asserts it), and a mild
+    cap -- a 64-token budget reduced to 43, say -- multiplies the count by well under two. Chunking
+    those would trade a real property for no real protection. So the cap only applies past
+    `_WINDOW_BATCH_BLOWUP`x, and then bounds the pass at the count the un-capped budget would have
+    produced: peak memory stays at parity with the behaviour before the cap, and the scan still reads
+    the whole document, just in more passes. An explicit `batch_size` is always honoured --
+    `check_batch_size` decides what counts as explicit, and a value it refuses is one no chunker
+    downstream could honour either.
+    """
+    batch_size = check_batch_size(batch_size)
+    if batch_size and batch_size > 0:
+        return batch_size
+    if window >= config_budget:
+        return None                       # not capped: one pass, exactly as before
+    unclamped = max(1, -(-n_windows * max(1, window // 2) // max(1, config_budget // 2)))
+    if n_windows <= unclamped * _WINDOW_BATCH_BLOWUP:
+        return None                       # a mild cap: keep the single shared pass
+    return unclamped
 
 def collapsed_options(qids, items) -> Dict[str, Dict[str, Optional[int]]]:
     """The questions whose options no longer have a token span each, from per-item stats.
@@ -275,6 +588,153 @@ class _DynamicMultiheadAttention(nn.MultiheadAttention):
         return self.out_proj(attn), None
 
 
+def unpermute_probs(p: np.ndarray, option_order: Optional[List[int]]) -> np.ndarray:
+    """Put a slot-ordered probability row back into the caller's option order.
+
+    `build_sequence` puts option `option_order[s]` in slot `s`, so a model row comes back
+    indexed by slot. Everything downstream indexes by option -- `zip(keys, p)` for a choice,
+    `arange(k) * p` for a score level, `p[1]` for noul-true -- so the row has to be inverted
+    first or the probabilities end up attached to the wrong options, which is silent.
+
+    A missing or mismatched order returns `p` untouched, so the canonical path is unaffected.
+    """
+    if option_order is None or len(option_order) != len(p):
+        return p
+    canonical = np.empty_like(p)
+    canonical[np.asarray(option_order, dtype=int)] = p
+    return canonical
+
+
+def _can_use_cpu_head(layer, h):
+    # Keep training, export/compile, other devices/precisions and instrumented/custom layers
+    # on the original path. Hooks must still observe the full sequence they registered for.
+    if (torch._dynamo.is_compiling() or torch.jit.is_tracing() or torch.jit.is_scripting()
+            or h.device.type != "cpu" or h.dtype != torch.float32 or torch.is_grad_enabled()
+            or _autocast_enabled("cpu")
+            or type(layer) is not nn.TransformerEncoderLayer or not layer.norm_first):
+        return False
+    if (type(layer.linear1) is not nn.Linear or type(layer.linear2) is not nn.Linear
+            or type(layer.norm1) is not nn.LayerNorm or type(layer.norm2) is not nn.LayerNorm
+            or layer.activation not in (F.relu, F.gelu)
+            or any(type(m) is not nn.Dropout for m in (layer.dropout, layer.dropout1, layer.dropout2))):
+        return False
+    attn = layer.self_attn
+    if (type(attn) not in (nn.MultiheadAttention, _DynamicMultiheadAttention)
+            or not attn.batch_first or not attn._qkv_same_embed_dim
+            or attn.in_proj_weight is None or attn.bias_k is not None or attn.bias_v is not None or attn.add_zero_attn
+            or type(attn.out_proj) not in (nn.Linear, nn.modules.linear.NonDynamicallyQuantizableLinear)):
+        return False
+    if (nn.modules.module._global_forward_hooks or nn.modules.module._global_forward_pre_hooks):
+        return False
+    return not any(m.training or m._forward_hooks or m._forward_pre_hooks or "forward" in m.__dict__
+                   or getattr(m, "_compiled_call_impl", None) is not None for m in layer.modules())
+
+
+def _cpu_head(layer, h, pad, positions=None):
+    normalized = layer.norm1(h)
+    attn, d = layer.self_attn, h.shape[-1]
+    weight, bias = attn.in_proj_weight, attn.in_proj_bias
+    if positions is None:
+        selected = h
+        q, k, v = F.linear(normalized, weight, bias).chunk(3, dim=-1)
+    else:
+        # Earlier layers retain every query: their outputs are keys/values for the next layer.
+        idx = positions[:, :, None].expand(-1, -1, d)
+        selected = h.gather(1, idx)
+        q = F.linear(normalized.gather(1, idx), weight[:d], None if bias is None else bias[:d])
+        k, v = F.linear(normalized, weight[d:], None if bias is None else bias[d:]).chunk(2, dim=-1)
+    q, k, v = (t.unflatten(-1, (attn.num_heads, attn.head_dim)).transpose(1, 2) for t in (q, k, v))
+    out = F.scaled_dot_product_attention(q, k, v, attn_mask=~pad[:, None, None, :], dropout_p=0.0)
+    selected = selected + layer.dropout1(attn.out_proj(out.transpose(1, 2).flatten(-2)))
+    return selected + layer.dropout2(layer.linear2(layer.dropout(layer.activation(layer.linear1(layer.norm2(selected))))))
+
+
+def _can_use_cpu_windows(encoder, input_ids, attention_mask):
+    # Transformers 4.x has a different ModernBERT layer/RoPE API. Keep its original forward.
+    if (torch._dynamo.is_compiling() or torch.jit.is_tracing() or torch.jit.is_scripting()
+            or input_ids.device.type != "cpu" or torch.is_grad_enabled() or _autocast_enabled("cpu")
+            or input_ids.ndim != 2 or input_ids.shape[1] < 512 or not isinstance(attention_mask, torch.Tensor)
+            or attention_mask.shape != input_ids.shape
+            or type(encoder).__module__ != "transformers.models.modernbert.modeling_modernbert"):
+        return False
+    from transformers import __version__ as transformers_version
+    if transformers_version.split(".")[0] != "5":
+        return False
+    from transformers.models.modernbert.modeling_modernbert import (
+        ModernBertModel, ModernBertEncoderLayer, ModernBertAttention, ALL_ATTENTION_FUNCTIONS,
+    )
+    from transformers.integrations.sdpa_attention import sdpa_attention_forward
+    from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, sdpa_mask
+    if (ALL_ATTENTION_FUNCTIONS.get("sdpa") is not sdpa_attention_forward
+            or ALL_MASK_ATTENTION_FUNCTIONS.get("sdpa") is not sdpa_mask):
+        return False
+    cfg = encoder.config
+    types = getattr(cfg, "layer_types", None)
+    radius = getattr(cfg, "sliding_window", None)
+    rope = getattr(cfg, "rope_parameters", {})
+    if (type(encoder) is not ModernBertModel or cfg._attn_implementation != "sdpa"
+            or not types or len(types) != len(encoder.layers) or "sliding_attention" not in types
+            or not isinstance(radius, int) or radius < 1 or input_ids.shape[1] <= 2 * radius
+            or set(types) - {"full_attention", "sliding_attention"} or not isinstance(rope, dict)
+            or getattr(cfg, "output_attentions", False) or getattr(cfg, "output_hidden_states", False)
+            or any(rope.get(kind, {}).get("rope_type") != "default" for kind in types)
+            or any(type(layer) is not ModernBertEncoderLayer or type(layer.attn) is not ModernBertAttention
+                   or layer.attn.config is not cfg or layer.attention_type != kind
+                   for layer, kind in zip(encoder.layers, types))):
+        return False
+    if (nn.modules.module._global_forward_hooks or nn.modules.module._global_forward_pre_hooks
+            or any(m.training or m._forward_hooks or m._forward_pre_hooks or "forward" in m.__dict__
+                   or getattr(m, "_compiled_call_impl", None) is not None for m in encoder.modules())
+            or any(p.device.type != "cpu" or p.dtype != torch.float32 for p in encoder.parameters())):
+        return False
+    # The helper accepts ordinary binary key-padding masks, never arbitrary additive/dict masks.
+    return bool(((attention_mask == 0) | (attention_mask == 1)).all())
+
+
+def _cpu_window_attention(q, k, v, valid, radius, block=64):
+    # Overlapping key blocks retain the original inclusive |query - key| <= radius band.
+    batch, heads, length, dim = q.shape
+    chunks = (length + block - 1) // block
+    tail, width = chunks * block - length, block + 2 * radius
+    queries = F.pad(q, (0, 0, 0, tail)).reshape(batch, heads, chunks, block, dim)
+    queries = queries.permute(0, 2, 1, 3, 4).reshape(batch * chunks, heads, block, dim)
+
+    def windows(tensor):
+        padded = F.pad(tensor, (0, 0, radius, radius + tail))
+        return padded.unfold(2, width, block).permute(0, 2, 1, 4, 3).reshape(batch * chunks, heads, width, dim)
+
+    keys, values = windows(k), windows(v)
+    valid = F.pad(valid, (radius, radius + tail), value=False).unfold(1, width, block)
+    valid = valid.reshape(batch * chunks, width)
+    offsets = torch.arange(width, device=q.device)[None] - (torch.arange(block, device=q.device)[:, None] + radius)
+    mask = (offsets.abs() <= radius)[None, None] & valid[:, None, None, :]
+    out = F.scaled_dot_product_attention(queries, keys, values, attn_mask=mask, dropout_p=0.0)
+    return out.reshape(batch, chunks, heads, block, dim).permute(0, 2, 1, 3, 4).reshape(
+        batch, heads, chunks * block, dim)[:, :, :length]
+
+
+def _cpu_window_encoder(encoder, input_ids, attention_mask):
+    from transformers.models.modernbert.modeling_modernbert import apply_rotary_pos_emb
+
+    valid = attention_mask.bool()
+    h = encoder.embeddings(input_ids=input_ids)
+    position_ids = torch.arange(input_ids.shape[1], device=input_ids.device)[None]
+    rotary = {kind: encoder.rotary_emb(h, position_ids, kind) for kind in set(encoder.config.layer_types)}
+    full_mask = None if valid.all() else valid[:, None, None, :]
+    for layer in encoder.layers:
+        if layer.attention_type == "full_attention":
+            h = layer(h, attention_mask=full_mask, position_embeddings=rotary[layer.attention_type])
+            continue
+        attn = layer.attn
+        qkv = attn.Wqkv(layer.attn_norm(h)).view(*h.shape[:-1], 3, -1, attn.head_dim)
+        q, k, v = (part.transpose(1, 2) for part in qkv.unbind(-3))
+        q, k = apply_rotary_pos_emb(q, k, *rotary[layer.attention_type], unsqueeze_dim=1)
+        out = _cpu_window_attention(q, k, v, valid, encoder.config.sliding_window)
+        h = h + attn.out_drop(attn.Wo(out.transpose(1, 2).reshape_as(h).contiguous()))
+        h = h + layer.mlp(layer.mlp_norm(h))
+    return encoder.final_norm(h)
+
+
 class DecisionModel(nn.Module):
     """Bidirectional transformer encoder backbone + typed decision head."""
 
@@ -310,22 +770,44 @@ class DecisionModel(nn.Module):
             self.temperature = torch.empty_like(self.temperature, device="cpu")
         self.head_checkpointing = False
 
-    def forward(self, input_ids, attention_mask, marker_pos, marker_mask, qtype, detach_encoder: bool = False):
-        h = self.encoder(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
+    def forward(self, input_ids, attention_mask, marker_pos, marker_mask, qtype, detach_encoder: bool = False,
+                position_ids=None, option_ids=None):
+        if option_ids is None:
+            if not self.training and _can_use_cpu_windows(self.encoder, input_ids, attention_mask):
+                h = _cpu_window_encoder(self.encoder, input_ids, attention_mask)
+            else:
+                h = self.encoder(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
+        else:
+            # Parallel option layout (`parallel_layout`). The head below has no positional
+            # encoding, so with order-blind marker embeddings the logits permute with the options.
+            masks = parallel_option_masks(attention_mask, position_ids, option_ids,
+                                          getattr(self.encoder.config, "sliding_window", None))
+            h = self.encoder(input_ids=input_ids, attention_mask=masks, position_ids=position_ids).last_hidden_state
         if detach_encoder:
             h = h.detach()
         h = h + self.type_emb(qtype)[:, None, :]
+        selected = False
         if self.head is not None:
             pad = ~attention_mask.bool()
-            for layer in self.head.layers:
+            for i, layer in enumerate(self.head.layers):
                 if self.head_checkpointing and self.training and torch.is_grad_enabled():
                     # Non-reentrant checkpointing also trains the head when its input
                     # is frozen. Default RNG preservation keeps dropout consistent.
                     h = checkpoint(layer, h, src_key_padding_mask=pad, use_reentrant=False)
+                elif not self.training and _can_use_cpu_head(layer, h):
+                    # The scorer reads the markers; the action head also needs token zero.
+                    positions = None
+                    if i == len(self.head.layers) - 1 and marker_pos.shape[1] + 1 < h.shape[1]:
+                        positions = torch.cat([torch.zeros_like(marker_pos[:, :1]), marker_pos.clamp(min=0)], dim=1)
+                        selected = True
+                    h = _cpu_head(layer, h, pad, positions)
                 else:
                     h = layer(h, src_key_padding_mask=pad)
-        idx = marker_pos.clamp(min=0)[:, :, None].expand(-1, -1, h.size(-1))
-        m = torch.gather(h, 1, idx)
+        if selected:
+            m = h[:, 1:]
+        else:
+            idx = marker_pos.clamp(min=0)[:, :, None].expand(-1, -1, h.size(-1))
+            m = torch.gather(h, 1, idx)
         logits = self.scorer(m).squeeze(-1).float()
         logits = logits.masked_fill(~marker_mask, -1e4)
 
@@ -345,7 +827,12 @@ class DecisionModel(nn.Module):
             top2 = torch.cat([top1, torch.zeros_like(top1)], dim=-1)
         feats = torch.stack([top2[:, 0], top2[:, 0] - top2[:, 1], ent, k / 255.0], -1)
         pooled = h[:, 0].float()
-        act_logits = self.act_head(torch.cat([pooled, feats], -1))
+        act_input = torch.cat([pooled, feats], -1)
+        # Explicit-dtype exports run without autocast; keep the confidence maths in fp32,
+        # then match the head's weights. Autocast already chooses the linear's input dtype.
+        if not _autocast_enabled(h.device.type):
+            act_input = act_input.to(self.act_head[0].weight.dtype)
+        act_logits = self.act_head(act_input)
         return logits, act_logits
 
 
@@ -455,7 +942,18 @@ def td_lambda_targets(p_true: torch.Tensor, batch: Dict, lam: float = 1.0) -> to
 
 
 def ece_score(conf: np.ndarray, correct: np.ndarray, bins: int = 15) -> float:
-    """Expected Calibration Error across confidence bins."""
+    """Expected Calibration Error across confidence bins.
+
+    `bins` is the number of histogram buckets and must be an integer of at least 1. It is refused
+    rather than misread because `np.linspace(0, 1, bins + 1)` yields no interior edge for `0` and
+    `-1`: the loop body never runs and the function returns `0.0`, the best score ECE can report,
+    for a distribution that is anything but well calibrated. A count that arrives from a config
+    file as `0` therefore turns a calibration gate into one that always passes. `True` is refused
+    with the same argument -- it would silently histogram into a single bucket. Any other
+    `Integral` is accepted, a `numpy.int64` among them, since the arrays here are numpy's own.
+    """
+    if isinstance(bins, bool) or not isinstance(bins, Integral) or bins < 1:
+        raise ValueError("bins must be an integer of at least 1, got %r" % (bins,))
     if len(conf) == 0:
         return float("nan")
     edges = np.linspace(0, 1, bins + 1)
@@ -472,15 +970,23 @@ def answer_confidence(p: np.ndarray, k: int) -> float:
 
     This is the quantity temperature scaling fits, and the quantity every calibration figure in
     this repository is computed on -- both benchmark harnesses take `conf = max(probs)` before
-    calling `ece_score`. It is therefore the one confidence with the property the README's
-    gating section relies on: of the answers returned at confidence c, about c of them are right.
+    calling `ece_score`. The README's gating section relies on the property that goes with it:
+    of the answers returned at confidence c, about c of them are right. That property is
+    conditional, and the condition is not met by default -- it holds only after the temperatures
+    have been fitted and validated on held-out data for this checkpoint and this option count.
+    The shipped checkpoints are over-confident: `choice:11+` is fitted at 0.1006, a ~10x
+    sharpener that would publish a genuine 0.24 top probability as 0.9999. `clamp_temperature`
+    refuses it and applies `TEMP_MIN` (0.5) instead, which still sharpens 2x and publishes that
+    same 0.24 as 0.4993 -- so a threshold applied to these numbers still selects below model
+    accuracy (issue #394). The clamp bounds the damage; it does not calibrate anything.
 
     `confidence_from_probs` below reports a different quantity on a different scale and carries
     no such guarantee, so the two must not be compared against the same threshold.
     """
     if k < 1:
         return 1.0
-    return float(np.clip(np.max(p[:k]), 0.0, 1.0))
+    val = float(p[:k].max())
+    return 0.0 if val < 0.0 else (1.0 if val > 1.0 else val)
 
 
 def confidence_from_probs(p: np.ndarray, k: int) -> float:
@@ -488,12 +994,31 @@ def confidence_from_probs(p: np.ndarray, k: int) -> float:
 
     How concentrated the whole distribution is. Useful, but not calibrated: it is not what
     temperature scaling fits and not what the reported ECE measures. See `answer_confidence`.
+
+    The formula is reported only for ``k >= 2``: ``log(1)`` and ``log(0)`` are zero, so a
+    distribution over fewer than two options has no entropy scale to divide by. Those inputs
+    return ``1.0``, the *maximum* score this function can produce, whatever ``p`` holds -- an
+    empty or single-option question reads as perfectly concentrated, and a caller comparing the
+    reported `confidence` against any threshold sees a pass. That is not the same as the
+    abstention gate passing it: `laya.confidence` gates on `answer_confidence` first and reaches
+    this number only when that field is absent. The gate does pass a real one-option answer, for
+    a different reason -- a softmax over one logit is exactly ``[1.0]``, so both numbers are
+    ``1.0``. `laya.structured` builds such an answer from ``{"enum": ["solo"]}``, and the option
+    count is bounded only above (`MAX_OPTIONS`).
     """
     if k < 2:
         return 1.0
-    p = p[:k]
-    ent = -(p * np.log(np.clip(p, 1e-12, 1.0))).sum()
-    return float(np.clip(1.0 - ent / math.log(k), 0.0, 1.0))
+    # The scalar `np.clip` on the score is the part worth replacing (a native comparison is ~4x
+    # the dispatcher); the entropy sum itself stays vectorised. A Python loop over `pk` is faster
+    # below roughly k=40 and slower above it -- 0.9 us vs 2.4 us at k=11, but 14.6 us vs 3.0 us at
+    # k=256 -- and summing in a different order moves the last bits (1.7e-15 over 136k measured
+    # distributions). Both callers `round(..., 4)` this, so that drift is invisible today; it is
+    # the SDK goldens in laya-rust, laya-dotnet and laya-ts that have to keep reproducing these
+    # numbers, and there is no reason to spend bit-exactness on a microsecond.
+    pk = p[:k]
+    ent = -float((pk * np.log(np.clip(pk, 1e-12, 1.0))).sum())
+    score = 1.0 - ent / math.log(k)
+    return 0.0 if score < 0.0 else (1.0 if score > 1.0 else score)
 
 
 def temp_bucket(qtype: int, k: int) -> str:
@@ -510,14 +1035,121 @@ TEMP_MAX = 5.0
 
 
 def clamp_temperature(t, lo: float = TEMP_MIN, hi: float = TEMP_MAX) -> float:
-    """A usable temperature: `t` confined to [lo, hi], falling back to 1.0 if it is not a number."""
+    """A usable temperature: `t` confined to [lo, hi], falling back to 1.0 if it is not a number.
+
+    A bool is not a number either: `True`/`False` used to float to 1.0/0.0 here and read as
+    fitted/sharpening temperatures, the same class of quiet acceptance `check_min_confidence`
+    already refuses. A custom `lo`/`hi` still bounds either way.
+    """
+    if isinstance(t, bool):
+        return 1.0
     try:
         t = float(t)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # `OverflowError` is a number this function cannot read, not a bug in the caller: JSON's
+        # grammar has no double limit, so a temperature written as a 401-digit integer literal
+        # parses as an `int` and `float()` refuses it. (`1e400` in the same file is fine -- JSON
+        # reads that as a float, which is `inf`, and the check below already answers 1.0 for it.)
+        # `confidence._finite`, `hooks.validate_timeout` and `calibrate.apply_calibration_payload`
+        # all read this exception as "does not read as a number" already; here it used to escape,
+        # and with it every `Agent`/`ONNXAgent`/`load_calibration` load that had read the
+        # checkpoint off disk by then.
         return 1.0
     if t != t or t in (float("inf"), float("-inf")):    # NaN / inf
         return 1.0
     return min(hi, max(lo, t))
+
+
+def temperature_rejected(raw, applied: float) -> bool:
+    """Whether `raw` is not the number `clamp_temperature` turned into `applied`.
+
+    Loaders use this to name the entries they had to replace. The obvious test, `float(raw) !=
+    applied`, misses the bool case: `clamp_temperature(True)` returns the neutral 1.0 and
+    `float(True)` *is* 1.0, so a checkpoint or calibration file shipping `true` where a number
+    belongs read as an accepted temperature and loaded in silence, while `false` floated to 0.0,
+    mismatched and was reported. So ask the question `clamp_temperature` itself asks -- is this a
+    number at all -- instead of re-deriving its answer. A value that will not convert is rejected
+    the same way: it has a neutral fallback to report, and the diagnostic must never raise for it.
+    """
+    if isinstance(raw, bool):
+        return True
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        # The same "does not read as a number" `clamp_temperature` answers with 1.0, so the entry
+        # is named rather than the loader raising while it builds the warning about it. A wide
+        # integer literal is that case: it has a neutral fallback to report, and the value that
+        # `float()` cannot hold is exactly the one a reader needs to see.
+        return True
+    return value != applied
+
+
+def resolve_lang_temperatures(raw: Optional[Dict[str, Any]],
+                              base_temperature: Sequence[float]) -> Dict[str, Dict[str, Any]]:
+    """Parse the `lang_temperatures` option into `{language: {temperature, temperature_by_options}}`.
+
+    One implementation, because `Agent` and `ONNXAgent` both accept this option and both promise
+    the same confidences for it. Reading it with `cfg.get(...)` and `len(...)` before checking the
+    shape of either raised `AttributeError` and `TypeError` for exactly the inputs the
+    `ValueError` below is written for, after the whole checkpoint had loaded:
+
+        {"de": {"temperature": 2}}       -> TypeError: object of type 'int' has no len()
+        {"de": {"temperature": None}}    -> TypeError: object of type 'NoneType' has no len()
+        {"de": None}                     -> AttributeError: 'NoneType' object has no attribute 'get'
+
+    A `null` entry or a `null` temperature both mean "inherit the checkpoint's own", which is how
+    the `laya-ts` port reads the same option (`agent.ts:322-327`).
+
+    Every value still goes through `clamp_temperature`, and a value the clamp had to replace is named
+    in a `RuntimeWarning` for its language: `{"de": {"temperature": [True, 1.5, 2.0]}}` answers
+    `[1.0, 1.5, 2.0]` and `[99, 0.01, 1]` answers `[5.0, 0.5, 1.0]`, which is a different confidence
+    scale from the one the caller wrote. `temperature_rejected` is what distinguishes a replaced entry
+    from an accepted one.
+    """
+    resolved: Dict[str, Dict[str, Any]] = {}
+    for lang, cfg in (raw or {}).items():
+        if not isinstance(lang, str):
+            raise ValueError("Language override keys must be strings, got %r" % (lang,))
+        norm = lang.split("-")[0].lower()
+        if cfg is None:
+            cfg = {}
+        if not isinstance(cfg, dict):
+            raise ValueError("Language override %r must be a mapping, got %s"
+                             % (lang, type(cfg).__name__))
+        t_raw = cfg.get("temperature")
+        inherited = t_raw is None
+        if inherited:
+            t_raw = base_temperature
+        if not isinstance(t_raw, (list, tuple)) or len(t_raw) != 3:
+            raise ValueError("Language override %r temperature must be a list of 3 floats, got %r"
+                             % (lang, t_raw))
+        tbo_raw = cfg.get("temperature_by_options") or {}
+        if not isinstance(tbo_raw, dict):
+            raise ValueError("Language override %r temperature_by_options must be a mapping of "
+                             "bucket -> float, got %s" % (lang, type(tbo_raw).__name__))
+        temperature = [clamp_temperature(t) for t in t_raw]
+        by_options = {k: clamp_temperature(v) for k, v in tbo_raw.items()}
+        # An override that omits `temperature` inherits the checkpoint's own list, and the loader
+        # that got here has already reported the entries it replaced in it. Repeating that line once
+        # per language would bury the overrides a reader is actually holding.
+        entries = [] if inherited else [
+            ("temperature[%d]" % i, raw, applied)
+            for i, (raw, applied) in enumerate(zip(t_raw, temperature))
+        ]
+        entries += [("%s" % k, v, by_options[k]) for k, v in tbo_raw.items()]
+        rejected = ["%s=%r -> %g" % (name, raw, applied)
+                    for name, raw, applied in entries if temperature_rejected(raw, applied)]
+        if rejected:
+            warnings.warn(
+                "laya: language override %r ships invalid temperatures or values outside "
+                "[%g, %g]; using %s. Treat confidence from the affected entries as uncalibrated."
+                % (lang, TEMP_MIN, TEMP_MAX, ", ".join(rejected)),
+                RuntimeWarning, stacklevel=2)
+        resolved[norm] = {
+            "temperature": temperature,
+            "temperature_by_options": by_options,
+        }
+    return resolved
 
 
 def amp_dtype(name: Optional[str]) -> torch.dtype:
@@ -530,21 +1162,25 @@ def collate_items(batch, pad_id: int):
         return None
     n, L = len(items), max(len(it["ids"]) for it in items)
     kmax = max(len(it["markers"]) for it in items)
-    ids = torch.full((n, L), pad_id, dtype=torch.long)
-    att = torch.zeros((n, L), dtype=torch.long)
-    mpos = torch.zeros((n, kmax), dtype=torch.long)
-    mmask = torch.zeros((n, kmax), dtype=torch.bool)
+    ids = np.full((n, L), pad_id, dtype=np.int64)
+    att = np.zeros((n, L), dtype=np.int64)
+    mpos = np.zeros((n, kmax), dtype=np.int64)
+    mmask = np.zeros((n, kmax), dtype=bool)
     has_target = any("target" in it for it in items)
-    target = torch.zeros((n, kmax), dtype=torch.float32) if has_target else None
+    target = np.zeros((n, kmax), dtype=np.float32) if has_target else None
 
     for i, it in enumerate(items):
-        ids[i, : len(it["ids"])] = torch.tensor(it["ids"])
-        att[i, : len(it["ids"])] = 1
-        k = len(it["markers"])
-        mpos[i, :k] = torch.tensor(it["markers"])
+        it_ids = it["ids"]
+        l_ids = len(it_ids)
+        ids[i, :l_ids] = it_ids
+        att[i, :l_ids] = 1
+        markers = it["markers"]
+        k = len(markers)
+        mpos[i, :k] = markers
         mmask[i, :k] = True
         if has_target and "target" in it:
-            if len(it["target"]) > k:
+            t = it["target"]
+            if len(t) > k:
                 # Otherwise this lands as "The expanded size of the tensor (k) must match the
                 # existing size (kmax)" from inside the assignment, which says nothing about the
                 # actual mistake: a target with more entries than the item has options. The limit
@@ -552,18 +1188,29 @@ def collate_items(batch, pad_id: int):
                 # batch a longer sibling row must not legitimise extra entries (#311).
                 raise ValueError(
                     "collate_items: item %d has %d target entries but only %d marker positions; "
-                    "a target needs one entry per option" % (i, len(it["target"]), k))
-            target[i, : len(it["target"])] = torch.tensor(it["target"], dtype=torch.float32)
+                    "a target needs one entry per option" % (i, len(t), k))
+            target[i, : len(t)] = t
 
     res = {
-        "input_ids": ids,
-        "attention_mask": att,
-        "marker_pos": mpos,
-        "marker_mask": mmask,
-        "qtype": torch.tensor([it["qtype"] for it in items]),
-        "label": torch.tensor([it.get("label", -1) for it in items]),
-        "meta": [{k: it[k] for k in it if k not in ("ids", "markers", "target")} for it in items],
+        "input_ids": torch.from_numpy(ids),
+        "attention_mask": torch.from_numpy(att),
+        "marker_pos": torch.from_numpy(mpos),
+        "marker_mask": torch.from_numpy(mmask),
+        "qtype": torch.from_numpy(np.array([it["qtype"] for it in items], dtype=np.int64)),
+        "label": torch.from_numpy(np.array([it.get("label", -1) for it in items], dtype=np.int64)),
+        "meta": [{k: it[k] for k in it if k not in ("ids", "markers", "target", "layout")} for it in items],
     }
     if target is not None:
-        res["target"] = target
+        res["target"] = torch.from_numpy(target)
+    if any("layout" in it for it in items):
+        # All or none: a batch that mixes layouts would run half its rows through the wrong masks
+        if not all("layout" in it for it in items):
+            raise ValueError("collate_items: some items carry a parallel layout and some do not")
+        pos = np.zeros((n, L), dtype=np.int64)
+        opt = np.zeros((n, L), dtype=np.int64)
+        for i, it in enumerate(items):
+            l_ids = len(it["ids"])
+            pos[i, :l_ids] = it["layout"]["position_ids"]
+            opt[i, :l_ids] = it["layout"]["option_ids"]
+        res["position_ids"], res["option_ids"] = torch.from_numpy(pos), torch.from_numpy(opt)
     return res

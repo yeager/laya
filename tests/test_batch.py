@@ -11,12 +11,16 @@ These tests need no model weights. They cover:
 """
 import inspect
 import os
+import re
 import sys
+from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import numpy as np  # noqa: E402
+import torch  # noqa: E402
 
 from laya import agent as _agent  # noqa: E402
 from laya.agent import Agent  # noqa: E402
@@ -67,6 +71,10 @@ NQ = 2
 QUESTIONS = {"a": {"type": "noul", "instructions": "?"}, "b": {"type": "noul", "instructions": "?"}}
 
 
+# `_encode_state` items carry the state truncation counts that `predict_batch` reports in `usage` (#174)
+NO_STATE_STATS = {"state_tokens": 0, "state_tokens_used": 0, "state_tokens_dropped": 0, "truncated": False}
+
+
 def make_fake():
     fake = _agent.Agent.__new__(_agent.Agent)
     fake.tok = type("Tok", (), {"pad_token_id": 0})()
@@ -75,7 +83,7 @@ def make_fake():
 
     def _encode_state(state, ids, internal):
         # one 3-token, 2-marker item per question; content is irrelevant to the mapping test
-        return [{"ids": [1, 2, 3], "markers": [0, 1], "qtype": 2} for _ in ids]
+        return [{"ids": [1, 2, 3], "markers": [0, 1], "qtype": 2, "state_stats": NO_STATE_STATS} for _ in ids]
 
     def _forward(b):
         n = b["input_ids"].shape[0]
@@ -105,7 +113,8 @@ def make_length_fake():
         fake.encoded.append(state)
         limit = overrides.get("max_len", 100)
         # Question rows have different lengths; sorting must use the longest.
-        return [{"ids": [state["id"] + 1] * min(limit, size), "markers": [0, 1], "qtype": 2}
+        return [{"ids": [state["id"] + 1] * min(limit, size), "markers": [0, 1], "qtype": 2,
+                 "state_stats": NO_STATE_STATS}
                 for size in (3, state["length"])]
 
     def forward(batch):
@@ -159,11 +168,58 @@ for batch_size in (None, 0, -1, 1, 100):
           plain.predict_batch(states, QUESTIONS, batch_size=batch_size))
     check("length/no-op grouping for batch_size=%r" % batch_size, grouped.batch_rows, plain.batch_rows)
 
+# ------------------------------------------------------------- the chunk count is a shape, not a sign
+# `batch_size` is spent as a `range()` step, so a value `range()` cannot spend used to leak the
+# interpreter's own error from the middle of the batch loop: measured on the fake above, `2.5`
+# raised `'float' object cannot be interpreted as an integer` and `"2"` raised `'>' not supported
+# between instances of 'str' and 'int'` -- the second one from the `> 0` test, before a single
+# state was encoded. `laya/mcp/tools.py` and `laya/serve.py` refused both shapes before the call
+# ever reached here, so only the Python route -- the documented one, and the one with no schema in
+# front of it -- met the raw `TypeError`. `common.check_batch_size` now refuses them by name, at
+# the entry, ahead of the hooks.
+for bad in (2.5, 2.0, "2", "", True, False, [2], {"n": 2}, float("nan"), float("inf")):
+    check_raises("chunk/batch_size %r is refused by name" % (bad,), ValueError,
+                 lambda b=bad: make_length_fake().predict_batch(states, QUESTIONS, batch_size=b))
+
+try:
+    make_length_fake().predict_batch(states, QUESTIONS, batch_size=2.5)
+except ValueError as exc:
+    check("chunk/the refusal names the value it cannot use", str(exc),
+          "batch_size must be an integer count of states, got 2.5")
+else:
+    check_true("chunk/the refusal names the value it cannot use", False, "no ValueError raised")
+
+# A `bool` is refused with the same argument `ece_score` makes for `bins`, but against a worse
+# failure than a crash: `True` *is* an `int` to `range()`, so it capped every pass at one state and
+# switched `sort_by_length` off, because that knob's own gate is `1 < chunk`. Both were silent, and
+# both are in the loop above now.
+
+# The three "no cap" spellings stay legal: `laya-java/fixtures/window_plan.json`'s `batch_cap` grid
+# replays `(None, 0, -1, 1, 8)` as unset-or-explicit through the Java, Go, C# and C++ ports, whose
+# typed `int` treats zero and negative as "unset". The guard stops at the shape, never at the sign.
+six = ["s%d" % i for i in range(6)]
+for unset in (None, 0, -1, 10 ** 400):
+    f = make_fake()
+    f.predict_batch(six, QUESTIONS, batch_size=unset)
+    check("chunk/batch_size=%r is one pass over every state" % (unset,), f._forward_calls, [12])
+
+# `Integral`, not `int`, is the test: `numpy.int64` spends in `range()` exactly as well, and a
+# caller who derives the cap from an array shape is the common case. `ece_score` accepts it for the
+# same reason.
+np_cap = make_fake()
+np_cap.predict_batch(six, QUESTIONS, batch_size=np.int64(3))
+check("chunk/a numpy integer cap is spent, not refused", np_cap._forward_calls, [6, 6])
+
 f = make_length_fake()
 check("length/empty inputs", f.predict_batch([], QUESTIONS, sort_by_length=True), [])
 check("length/empty questions", f.predict_batch(states[:1], {}, sort_by_length=True)[0]["answers"], {})
 check("length/empty cases do not encode", f.encoded, [])
-f.predict_batch(states, QUESTIONS, sort_by_length=True, on_predict_start=lambda ctx: ctx.skip([]))
+# The cache pattern carries one entry per state (see docs/hooks/api.md); an empty skip
+# would return zero rows for this 37-state call, which `skip()` refuses as the contract
+# violation it is. What this pins is that a skip short-circuits before sorting/encoding.
+f.predict_batch(states, QUESTIONS, sort_by_length=True,
+                on_predict_start=lambda ctx: ctx.skip(
+                    [{"model": "cached", "answers": {}, "usage": {}} for _ in ctx.states]))
 check("length/cache skip does not encode", f.encoded, [])
 
 plain, grouped = make_length_fake(), make_length_fake()
@@ -192,6 +248,96 @@ check("length/error hook receives failure once", [str(e) for e in errors], ["for
 
 f = make_fake()
 check("orchestration/empty states -> empty list", f.predict_batch([], QUESTIONS), [])
+
+# What the end hook of that same call sees. `predict_batch`'s finally block guards the usage
+# aggregation with `ctx.results is not None`, not with truthiness, and `[]` is the one value where
+# the two disagree: truthiness would leave `ctx.usage` as None on an empty batch, which is exactly
+# the value a call that raised before any result leaves behind. docs/hooks/lifecycle.md's
+# "Empty inputs" table states the difference to readers who write audit hooks against `ctx.usage`,
+# so it is pinned here against the real method.
+end_seen = []
+
+
+class WatchEnd:
+    def on_predict_end(self, ctx):
+        end_seen.append((ctx.results, ctx.usage))
+
+
+f = make_fake()
+f.predict_batch([], QUESTIONS, hooks=[WatchEnd()])
+check("orchestration/empty batch: the end hook still runs, once", len(end_seen), 1)
+check("orchestration/empty batch: results [] but usage summed, not None", end_seen[0],
+      ([], {"input_tokens": 0, "output_tokens": 0}))
+
+end_seen.clear()
+f = make_fake()
+f.predict_batch(["s0", "s1"], {}, hooks=[WatchEnd()])
+check("orchestration/no questions: usage is the sum of the empty payloads", end_seen[0][1],
+      {"input_tokens": 0, "output_tokens": 0})
+
+end_seen.clear()
+f = make_fake()
+f._forward = fail_forward
+check_raises("orchestration/forward error propagates on one state", RuntimeError,
+             lambda: f.predict_batch(["s0"], QUESTIONS, hooks=[WatchEnd()]))
+check("orchestration/a failed call is the only one that leaves usage None", end_seen,
+      [(None, None)])
+
+# The same guard read from both sides. lifecycle.md transcribes this `finally` block into its
+# diagram, so the transcription has to track the code -- a guard that changes shape in one of the
+# two is a page that now lies about when `ctx.usage` is None. Source inspection is already how this
+# file's contract section pins `predict_batch` (it reads `Agent.predict is Agent.system_one` off the
+# class); the doc side is a literal pull out of the fenced diagram. Box-drawing characters and the
+# diagram's own arrows are why both sides go through one regex instead of a line compare.
+_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _finally_guard(text):
+    """The condition the first `if` after `finally:` tests, as written."""
+    tail = text.split("finally:", 1)
+    if len(tail) < 2:
+        return None
+    found = re.search(r"if (ctx\.results[^:]*)", tail[1])
+    return found.group(1).strip() if found else None
+
+
+_code_text = inspect.getsource(Agent.predict_batch)
+with open(os.path.join(_REPO, "docs", "hooks", "lifecycle.md"), encoding="utf-8") as _life:
+    _doc_text = _life.read()
+check("guard/predict_batch has exactly one finally block to transcribe",
+      _code_text.count("finally:"), 1)
+check_true("guard/lifecycle.md's diagram has a finally block", "finally:" in _doc_text)
+# The diagram is the text between the section heading and its closing fence.
+_diagram = _doc_text.split("## Agent.predict_batch", 1)[1].split("```", 2)[1]
+_GUARD_CODE = _finally_guard(_code_text)
+_GUARD_DOC = _finally_guard(_diagram)
+check("guard/the diagram tests what the code tests", _GUARD_DOC, _GUARD_CODE)
+check_true("guard/and that guard is the identity test, not truthiness",
+           _GUARD_CODE == "ctx.results is not None", repr(_GUARD_CODE))
+
+
+def _stmts_after_guard(text):
+    """The call names the two statements that follow that guard, in source order.
+
+    Scoped after `finally:` for the same reason `_finally_guard` is: the body has an earlier
+    `if ctx.results is None:` on the cache-hit branch, and transcribing that one would be a
+    different claim.
+    """
+    tail = text.split("finally:", 1)
+    if len(tail) < 2:
+        return []
+    lines = tail[1].splitlines()
+    for n, ln in enumerate(lines):
+        if "if ctx.results" in ln:
+            return re.findall(r"\b([a-z_]+)\(", "\n".join(lines[n + 1:n + 3]))
+    return []
+
+
+_code_stmts = _stmts_after_guard(_code_text)
+check("guard/the guard runs two statements worth transcribing", _code_stmts,
+      ["aggregate_usage", "apply_confidence_gate"])
+check("guard/and the diagram transcribes both of them",
+      _stmts_after_guard(_diagram), _code_stmts)
 
 f = make_fake()
 res = f.predict_batch(["s0", "s1", "s2"], QUESTIONS)
@@ -303,6 +449,93 @@ check_raises("min_confidence/out-of-range rejected", ValueError,
              lambda: make_confidence_fake().predict_batch(["s0"], QUESTIONS, min_confidence=1.5))
 check_raises("min_confidence/bool rejected", ValueError,
              lambda: make_confidence_fake().predict_batch(["s0"], QUESTIONS, min_confidence=True))
+# A legend maps a level index to the TEXT of that level. Its keys are already strings, and
+# `structured` stringifies every level it builds, so a numeric scale written directly used to be
+# the one path that echoed the caller's own type back: `{"0": 1, "1": 2}` instead of
+# `{"0": "1", "1": "2"}`. That made the response's JSON types depend on the input's types, so a
+# client that reads a level as a string had to handle a number as well.
+#
+# `render_criterion` is what renders the text, so a structured level comes back as the JSON the
+# model was shown rather than a Python repr, and bool/None follow JSON spelling (`true`, `null`).
+for label, crit, want in (
+    ("int levels", [1, 2, 3], {"0": "1", "1": "2", "2": "3"}),
+    ("float levels", [1.5, 2.5], {"0": "1.5", "1": "2.5"}),
+    ("bool levels", [True, False], {"0": "true", "1": "false"}),
+    ("string levels", ["low", "high"], {"0": "low", "1": "high"}),
+    ("dict level", [{"a": 1}], {"0": '{"a": 1}'}),
+    ("list level", [[1, 2]], {"0": "[1, 2]"}),
+):
+    internal = {"level": {"t": "score", "crit": crit}}
+    k = len(crit)
+    logits = np.tile(np.log([1.0 / k] * k), (k, 1))
+    act = np.array([[0.25, 0.75]] * k)
+    result = decoder._decode_answers(
+        logits, act, [{"markers": [0, 1]}] * k, ["level"] * k, internal, 0
+    )
+    check("decode/score legend values are str (%s)" % label, result["level"]["legend"], want)
+    check_true("decode/score legend values have no non-str (%s)" % label,
+               all(isinstance(v, str) for v in result["level"]["legend"].values()),
+               result["level"]["legend"])
+
+
+# --------------------------------------------------------------- CUDA batch autocast lifetime
+# Fake CUDA device and autocast so this orchestration test also runs in CPU-only CI.
+def run_amp_scope_case(batch_size=2, device="cuda", amp=True, fast=None, compiled=False, fail=False):
+    fake = make_fake()
+    fake.device = torch.device(device)
+    fake.dtype = torch.bfloat16
+    fake.amp_enabled = amp
+    fake._fast = fast
+    fake._compiled = compiled
+    events = []
+
+    @contextmanager
+    def record_autocast(**kwargs):
+        events.append(("enter", kwargs))
+        try:
+            yield
+        finally:
+            events.append(("exit", kwargs))
+
+    original_forward = fake._forward
+
+    def forward(batch):
+        events.append(("forward", _agent._BATCH_AUTOCAST_CACHE.get()))
+        if fail:
+            raise ValueError("forward failed")
+        return original_forward(batch)
+
+    fake._forward = forward
+    with patch.object(torch, "autocast", side_effect=record_autocast):
+        try:
+            fake.predict_batch(["s0", "s1", "s2"], QUESTIONS, batch_size=batch_size,
+                               on_predict_end=lambda ctx: events.append(("end", None)),
+                               hooks=SimpleNamespace(on_error=lambda ctx: events.append(("error", None))))
+        except ValueError:
+            if not fail:
+                raise
+    return events
+
+
+scoped = run_amp_scope_case()
+check("autocast/multiple forwards use one enclosing scope",
+      [name for name, _ in scoped], ["enter", "forward", "forward", "exit", "end"])
+check("autocast/outer scope disables autocast between forwards",
+      scoped[0][1], {"device_type": "cuda", "dtype": torch.bfloat16, "enabled": False})
+check("autocast/batch marker only active during forwards",
+      [value for name, value in scoped if name == "forward"], [True, True])
+check("autocast/batch marker reset before end hook", _agent._BATCH_AUTOCAST_CACHE.get(), False)
+check("autocast/single forward skips extra scope",
+      [name for name, _ in run_amp_scope_case(batch_size=None)], ["forward", "end"])
+for label, settings in (("CPU", {"device": "cpu"}), ("disabled AMP", {"amp": False}),
+                        ("fast path", {"fast": object()}), ("compiled path", {"compiled": True})):
+    check("autocast/%s skips extra scope" % label,
+          [name for name, _ in run_amp_scope_case(**settings)], ["forward", "forward", "end"])
+with patch.object(torch, "is_autocast_enabled", return_value=True):
+    check("autocast/caller-owned scope needs no extra scope",
+          [name for name, _ in run_amp_scope_case()], ["forward", "forward", "end"])
+check("autocast/error closes scope before error and end hooks",
+      [name for name, _ in run_amp_scope_case(fail=True)], ["enter", "forward", "exit", "error", "end"])
 
 
 # --------------------------------------------------------------------------- report
